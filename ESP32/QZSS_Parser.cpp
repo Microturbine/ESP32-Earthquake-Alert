@@ -5,6 +5,22 @@
 #include <stdio.h>
 #include <string.h>
 
+static bool isPrefectureAffected(const char* regName, const char* prefName) {
+    if (!regName || !prefName) return false;
+    char prefClean[32];
+    strncpy(prefClean, prefName, sizeof(prefClean) - 1);
+    prefClean[sizeof(prefClean) - 1] = '\0';
+    int len = strlen(prefClean);
+    if (len > 3) {
+        if (strcmp(&prefClean[len - 3], "県") == 0 ||
+            strcmp(&prefClean[len - 3], "府") == 0 ||
+            strcmp(&prefClean[len - 3], "都") == 0) {
+            prefClean[len - 3] = '\0';
+        }
+    }
+    return (strstr(regName, prefClean) != nullptr);
+}
+
 QzssParser qzssParser;
 
 QzssParser::QzssParser() {
@@ -12,21 +28,57 @@ QzssParser::QzssParser() {
     qzssState = 0;
     qzssTimeout = 0;
     alertText[0] = '\0';
+    sfrbxCount = 0;
+    mt43Count = 0;
+    mt44Count = 0;
+    lastL1sTime = 0;
+    strcpy(lastL1sHex, "None");
+    qzssMutex = xSemaphoreCreateMutex();
 }
 
-int QzssParser::getQzssState() { return qzssState; }
-const char* QzssParser::getAlertText() { return alertText; }
+int QzssParser::getQzssState() {
+    int s = 0;
+    if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+        s = qzssState;
+        xSemaphoreGive(qzssMutex);
+    }
+    return s;
+}
+
+String QzssParser::getAlertText() {
+    String text = "";
+    if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+        text = alertText;
+        xSemaphoreGive(qzssMutex);
+    }
+    return text;
+}
+
+String QzssParser::getLastL1sHex() {
+    String hex = "";
+    if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+        hex = lastL1sHex;
+        xSemaphoreGive(qzssMutex);
+    }
+    return hex;
+}
 
 void QzssParser::updateTimeouts(uint32_t now) {
-    if (qzssState > 0 && now > qzssTimeout) {
-        qzssState = 0;
-        alertText[0] = '\0';
+    if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+        if (qzssState > 0 && qzssTimeout > 0 && (int32_t)(now - qzssTimeout) > 0) {
+            qzssState = 0;
+            alertText[0] = '\0';
+        }
+        xSemaphoreGive(qzssMutex);
     }
 }
 
 void QzssParser::resetAlert() {
-    qzssState = 0;
-    alertText[0] = '\0';
+    if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+        qzssState = 0;
+        alertText[0] = '\0';
+        xSemaphoreGive(qzssMutex);
+    }
 }
 
 uint32_t QzssParser::getUbxBits(const uint8_t* data, int offset, int length) {
@@ -57,7 +109,12 @@ void QzssParser::parseUbx(uint8_t c) {
     switch (ubxState) {
     case SYNC1: if (c == 0xB5) ubxState = SYNC2; break;
     case SYNC2: if (c == 0x62) ubxState = CLASS; else ubxState = SYNC1; break;
-    case CLASS: msgClass = c; expectedCkA = c; expectedCkB = c; ubxState = ID; break;
+    case CLASS:
+        msgClass = c;
+        expectedCkA = c;                // CK_A = 0 + msgClass
+        expectedCkB = expectedCkA;      // CK_B = 0 + CK_A
+        ubxState = ID;
+        break;
     case ID: msgId = c; expectedCkA += c; expectedCkB += expectedCkA; ubxState = LEN1; break;
     case LEN1: msgLen = c; expectedCkA += c; expectedCkB += expectedCkA; ubxState = LEN2; break;
     case LEN2:
@@ -84,6 +141,7 @@ void QzssParser::parseUbx(uint8_t c) {
 void QzssParser::processRxmSfrbx() {
     uint8_t gnssId = ubxPayload[0];
     if (gnssId == 5) { // 準天頂衛星(QZSS)
+        sfrbxCount++;
         uint8_t numWords = ubxPayload[4];
         if (numWords == 8) {
             uint8_t l1s_msg[32];
@@ -99,10 +157,24 @@ void QzssParser::processRxmSfrbx() {
             uint32_t preamble = getUbxBits(l1s_msg, 0, 8);
             uint32_t mt = getUbxBits(l1s_msg, 8, 6);
 
-            if (preamble == 0x53) {
+            if (preamble == 0x53 || preamble == 0x9A || preamble == 0xC6) {
+                lastL1sTime = millis();
+                // Store hex (スレッドセーフに保護して書き込み)
+                if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+                    char* p = lastL1sHex;
+                    for (int i = 0; i < 32; i++) {
+                        sprintf(p, "%02X", l1s_msg[i]);
+                        p += 2;
+                    }
+                    *p = '\0';
+                    xSemaphoreGive(qzssMutex);
+                }
+
                 if (mt == 43) {
+                    mt43Count++;
                     decodeMT43(l1s_msg);
                 } else if (mt == 44) {
+                    mt44Count++;
                     decodeMT44(l1s_msg);
                 }
             }
@@ -132,27 +204,70 @@ void QzssParser::decodeMT43(const uint8_t* l1s_msg) {
     uint32_t reportClass = getUbxBits(l1s_msg, 14, 3);
     uint32_t disasterCat = getUbxBits(l1s_msg, 17, 4);
     
+    bool isOutOfRegion = false;
+    const char* myPrefName = nullptr;
+    if (settings.myRegionCode != 0) {
+        myPrefName = getPrefectureJisName(settings.myRegionCode);
+    }
+    
     if (reportClass == 7) {
         if (alertManager.hasRealAlert()) {
             return;
         }
-        qzssState = 1;
-        qzssTimeout = millis() + 15000;
-        snprintf(alertText, sizeof(alertText), "QZSS 訓練/試験(DC:%d)", disasterCat);
-        alertManager.addAlert(alertText, 15000, true);
+        char localText[128];
+        snprintf(localText, sizeof(localText), "QZSS 訓練/試験(DC:%d)", disasterCat);
+        
+        if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+            qzssState = 1;
+            qzssTimeout = millis() + 15000;
+            strncpy(alertText, localText, sizeof(alertText) - 1);
+            alertText[sizeof(alertText) - 1] = '\0';
+            xSemaphoreGive(qzssMutex);
+        }
+        alertManager.addAlert(localText, 15000, true, 0.0, 0.0, 0, 0, 0, isOutOfRegion);
         return;
     }
     
     if (reportClass >= 1 && reportClass <= 3) {
-        qzssState = 2;
-        qzssTimeout = millis() + 30000;
-        
         uint32_t it = getUbxBits(l1s_msg, 41, 2);
         if (it == 2) {
-            snprintf(alertText, sizeof(alertText), "災害警報(DC:%d) 取消/解除", disasterCat);
-            alertManager.addAlert(alertText, 30000, false);
+            char localText[128];
+            snprintf(localText, sizeof(localText), "災害警報(DC:%d) 取消/解除", disasterCat);
+            
+            if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+                qzssTimeout = millis() + 60000;
+                strncpy(alertText, localText, sizeof(alertText) - 1);
+                alertText[sizeof(alertText) - 1] = '\0';
+                xSemaphoreGive(qzssMutex);
+            }
+            
+            if (disasterCat == 1 || disasterCat == 2 || disasterCat == 3) {
+                alertManager.removeAlertsStartWith("緊急地震");
+                alertManager.removeAlertsStartWith("震源");
+                alertManager.removeAlertsStartWith("震度速報");
+            } else if (disasterCat == 5) {
+                alertManager.removeAlertsStartWith("津波警報");
+                alertManager.removeAlertsStartWith("大津波警報");
+                alertManager.removeAlertsStartWith("注意報/警報");
+            } else if (disasterCat == 6) {
+                alertManager.removeAlertsStartWith("北西太平洋津波");
+            } else if (disasterCat == 8) {
+                alertManager.removeAlertsStartWith("火山警報");
+            } else if (disasterCat == 10) {
+                alertManager.removeAlertsStartWith("気象");
+            } else if (disasterCat == 11) {
+                alertManager.removeAlertsStartWith("洪水");
+            } else if (disasterCat == 14) {
+                alertManager.removeAlertsStartWith("海上");
+            }
+            alertManager.addAlert(localText, 60000, false, 0.0, 0.0, 0, 0, 0, isOutOfRegion);
             return;
         }
+
+        double latitude = 0.0;
+        double longitude = 0.0;
+        int code = 0;
+        char localText[128] = "";
 
         switch (disasterCat) {
         case 1: { // 緊急地震速報 (EEW)
@@ -160,34 +275,66 @@ void QzssParser::decodeMT43(const uint8_t* l1s_msg) {
             uint32_t epi = getUbxBits(l1s_msg, 112, 10); // Ep
             uint32_t intLower = getUbxBits(l1s_msg, 122, 4); // Ll
             
-            const char* epiName = getQzssName(epi, EPICENTER_TABLE, sizeof(EPICENTER_TABLE)/sizeof(QzssCodeMap));
+            const char* epiName = getEpicenterName(epi);
             if (!epiName) epiName = "不明";
             
-            snprintf(alertText, sizeof(alertText), "緊急地震(%s/M%.1f/震度%s)", epiName, mag/10.0, getIntensityName(intLower));
+            snprintf(localText, sizeof(localText), "緊急地震(%s/M%.1f/震度%s)", epiName, mag/10.0, getIntensityName(intLower));
+            code = epi;
             break;
         }
         case 2: { // 震源
-            uint32_t mag = getUbxBits(l1s_msg, 106, 7); // Ma
-            uint32_t epi = getUbxBits(l1s_msg, 113, 10); // Ep
-            uint32_t depth = getUbxBits(l1s_msg, 97, 9); // De
+            uint32_t depth = getUbxBits(l1s_msg, 96, 9);
+            uint32_t mag = getUbxBits(l1s_msg, 105, 7);
+            uint32_t epi = getUbxBits(l1s_msg, 112, 10);
             
-            uint32_t latNs = getUbxBits(l1s_msg, 123, 1);
-            uint32_t latD = getUbxBits(l1s_msg, 124, 7);
-            uint32_t latM = getUbxBits(l1s_msg, 131, 6);
-            uint32_t lonEw = getUbxBits(l1s_msg, 143, 1);
-            uint32_t lonD = getUbxBits(l1s_msg, 144, 8);
-            uint32_t lonM = getUbxBits(l1s_msg, 152, 6);
+            uint32_t latNs = getUbxBits(l1s_msg, 122, 1);
+            uint32_t latD = getUbxBits(l1s_msg, 123, 7);
+            uint32_t latM = getUbxBits(l1s_msg, 130, 6);
+            uint32_t latS = getUbxBits(l1s_msg, 136, 6);
+            uint32_t lonEw = getUbxBits(l1s_msg, 142, 1);
+            uint32_t lonD = getUbxBits(l1s_msg, 143, 8);
+            uint32_t lonM = getUbxBits(l1s_msg, 151, 6);
+            uint32_t lonS = getUbxBits(l1s_msg, 157, 6);
 
-            const char* epiName = getQzssName(epi, EPICENTER_TABLE, sizeof(EPICENTER_TABLE)/sizeof(QzssCodeMap));
+            const char* epiName = getEpicenterName(epi);
             if (!epiName) epiName = "不明";
 
-            snprintf(alertText, sizeof(alertText), "震源(%s/M%.1f/深さ%dkm/%s%d度%d分)", 
-                     epiName, mag/10.0, depth == 511 ? 0 : depth, latNs ? "S" : "N", latD, latM, lonEw ? "W" : "E", lonD, lonM);
+            char magStr[16];
+            if (mag == 127) {
+                snprintf(magStr, sizeof(magStr), "M不明");
+            } else if (mag == 101) {
+                snprintf(magStr, sizeof(magStr), "M10.0以上");
+            } else if (mag == 126) {
+                snprintf(magStr, sizeof(magStr), "M8.0以上");
+            } else {
+                snprintf(magStr, sizeof(magStr), "M%.1f", mag / 10.0);
+            }
+
+            char depthStr[24];
+            if (depth == 511) {
+                snprintf(depthStr, sizeof(depthStr), "深さ不明");
+            } else if (depth == 501) {
+                snprintf(depthStr, sizeof(depthStr), "深さ500km以上");
+            } else {
+                snprintf(depthStr, sizeof(depthStr), "深さ%dkm", depth);
+            }
+
+            snprintf(localText, sizeof(localText), "震源(%s/%s/%s/%s%d度%d分%d秒/%s%d度%d分%d秒)", 
+                     epiName, magStr, depthStr, 
+                     latNs ? "S" : "N", latD, latM, latS, 
+                     lonEw ? "W" : "E", lonD, lonM, lonS);
+            
+            latitude = latD + latM / 60.0 + latS / 3600.0;
+            if (latNs) latitude = -latitude;
+            longitude = lonD + lonM / 60.0 + lonS / 3600.0;
+            if (lonEw) longitude = -longitude;
+            code = epi;
             break;
         }
         case 3: { // 震度
             uint32_t maxInt = 0;
             uint32_t maxPl = 0;
+            bool affectsMyRegion = false;
             for (int i = 0; i < 16; i++) {
                 uint32_t es = getUbxBits(l1s_msg, 70 + i*9, 3);
                 uint32_t pl = getUbxBits(l1s_msg, 73 + i*9, 6);
@@ -195,13 +342,20 @@ void QzssParser::decodeMT43(const uint8_t* l1s_msg) {
                     maxInt = es;
                     maxPl = pl;
                 }
+                if (pl > 0 && settings.myRegionCode != 0 && pl == settings.myRegionCode) {
+                    affectsMyRegion = true;
+                }
             }
             if (maxInt > 0) {
-                const char* plName = getQzssName(maxPl, PREFECTURE_JIS_TABLE, sizeof(PREFECTURE_JIS_TABLE)/sizeof(QzssCodeMap));
+                const char* plName = getPrefectureJisName(maxPl);
                 if (!plName) plName = "各地";
-                snprintf(alertText, sizeof(alertText), "震度速報(最大震度%s / %s等)", getIntensityName(maxInt), plName);
+                snprintf(localText, sizeof(localText), "震度速報(最大震度%s / %s等)", getIntensityName(maxInt), plName);
+                code = maxPl;
+                if (settings.myRegionCode != 0 && !affectsMyRegion) {
+                    isOutOfRegion = true;
+                }
             } else {
-                snprintf(alertText, sizeof(alertText), "各地の震度情報");
+                snprintf(localText, sizeof(localText), "各地の震度情報");
             }
             break;
         }
@@ -215,36 +369,66 @@ void QzssParser::decodeMT43(const uint8_t* l1s_msg) {
             else if (is == 5) infoName = "巨大地震注意";
             else if (is == 6) infoName = "調査終了";
             
-            snprintf(alertText, sizeof(alertText), "南海トラフ情報(%s)", infoName);
+            snprintf(localText, sizeof(localText), "南海トラフ情報(%s)", infoName);
+            code = is;
             break;
         }
         case 5: { // 津波警報
-            uint32_t code = getUbxBits(l1s_msg, 80, 4); // Dw
+            uint32_t codeVal = getUbxBits(l1s_msg, 80, 4); // Dw
             uint32_t reg = getUbxBits(l1s_msg, 100, 10); // Pl_1
-            const char* regName = getQzssName(reg, TSUNAMI_REGION_TABLE, sizeof(TSUNAMI_REGION_TABLE)/sizeof(QzssCodeMap));
+            const char* regName = getTsunamiRegionName(reg);
             if (!regName) regName = "一部沿岸";
 
-            const char* warnName = "注意報/警報";
-            if (code == 3) warnName = "津波警報";
-            else if (code == 4) warnName = "大津波警報";
-            else if (code == 5) warnName = "大津波警報発表";
-            else if (code == 2) warnName = "解除";
+            if (settings.myRegionCode != 0 && myPrefName) {
+                if (!isPrefectureAffected(regName, myPrefName)) {
+                    isOutOfRegion = true;
+                }
+            }
 
-            snprintf(alertText, sizeof(alertText), "%s(%s等)", warnName, regName);
+            if (codeVal == 2) {
+                if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+                    qzssTimeout = millis() + 60000;
+                    snprintf(alertText, sizeof(alertText), "津波警報 解除(%s等)", regName);
+                    xSemaphoreGive(qzssMutex);
+                }
+                alertManager.removeAlertsStartWith("津波警報");
+                alertManager.removeAlertsStartWith("大津波警報");
+                alertManager.removeAlertsStartWith("注意報/警報");
+                char cancelText[128];
+                snprintf(cancelText, sizeof(cancelText), "津波警報 解除(%s等)", regName);
+                alertManager.addAlert(cancelText, 60000, false, 0.0, 0.0, 0, 0, 0, isOutOfRegion);
+                return;
+            }
+
+            const char* warnName = "注意報/警報";
+            if (codeVal == 3) warnName = "津波警報";
+            else if (codeVal == 4) warnName = "大津波警報";
+            else if (codeVal == 5) warnName = "大津波警報発表";
+
+            snprintf(localText, sizeof(localText), "%s(%s等)", warnName, regName);
+            code = reg;
             break;
         }
         case 6: { // 北西太平洋津波
             uint32_t tp = getUbxBits(l1s_msg, 54, 3);
             uint32_t reg = getUbxBits(l1s_msg, 77, 7); // Pl_1
-            const char* regName = getQzssName(reg, COASTAL_REGION_TABLE, sizeof(COASTAL_REGION_TABLE)/sizeof(QzssCodeMap));
+            const char* regName = getCoastalRegionName(reg);
             if (!regName) regName = "沿岸";
-            snprintf(alertText, sizeof(alertText), "北西太平洋津波(%s/Tp:%d)", regName, tp);
+            
+            if (settings.myRegionCode != 0 && myPrefName) {
+                if (!isPrefectureAffected(regName, myPrefName)) {
+                    isOutOfRegion = true;
+                }
+            }
+
+            snprintf(localText, sizeof(localText), "北西太平洋津波(%s/Tp:%d)", regName, tp);
+            code = reg;
             break;
         }
         case 8: { // 火山
             uint32_t dw = getUbxBits(l1s_msg, 70, 7);
             uint32_t vo = getUbxBits(l1s_msg, 77, 12);
-            const char* voName = getQzssName(vo, VOLCANO_TABLE, sizeof(VOLCANO_TABLE)/sizeof(QzssCodeMap));
+            const char* voName = getVolcanoName(vo);
             if (!voName) voName = "付近の火山";
             
             const char* levelStr = "警報";
@@ -256,66 +440,178 @@ void QzssParser::decodeMT43(const uint8_t* l1s_msg) {
             else if (dw == 52) levelStr = "噴火";
             else if (dw == 62) levelStr = "噴火確認";
 
-            snprintf(alertText, sizeof(alertText), "火山警報(%s/%s)", voName, levelStr);
+            snprintf(localText, sizeof(localText), "火山警報(%s/%s)", voName, levelStr);
+            code = vo;
             break;
         }
         case 9: { // 降灰
             uint32_t vo = getUbxBits(l1s_msg, 72, 12);
-            const char* voName = getQzssName(vo, VOLCANO_TABLE, sizeof(VOLCANO_TABLE)/sizeof(QzssCodeMap));
+            const char* voName = getVolcanoName(vo);
             if (!voName) voName = "火山";
-            snprintf(alertText, sizeof(alertText), "降灰予報(%s)", voName);
+            snprintf(localText, sizeof(localText), "降灰予報(%s)", voName);
+            code = vo;
             break;
         }
         case 10: { // 気象
-            uint32_t ww = getUbxBits(l1s_msg, 57, 5); // Ww_1
-            uint32_t pl = getUbxBits(l1s_msg, 62, 19); // Pl_1
-            const char* wwName = getQzssName(ww, WEATHER_SUB_CAT_TABLE, sizeof(WEATHER_SUB_CAT_TABLE)/sizeof(QzssCodeMap));
-            if (!wwName) wwName = "気象特別警報";
-            const char* plName = getQzssName(pl, PREFECTURAL_FORECAST_TABLE, sizeof(PREFECTURAL_FORECAST_TABLE)/sizeof(QzssCodeMap));
-            if (!plName) plName = "一部地域";
-            
-            snprintf(alertText, sizeof(alertText), "%s(%s)", wwName, plName);
+            bool hasAlertAdded = false;
+            for (int pairIdx = 0; pairIdx < 5; pairIdx++) {
+                int wwOffset = 57 + pairIdx * 24;
+                int plOffset = 62 + pairIdx * 24;
+                
+                uint32_t ww = getUbxBits(l1s_msg, wwOffset, 5);
+                uint32_t pl = getUbxBits(l1s_msg, plOffset, 19);
+                
+                if (ww == 0 && pl == 0) {
+                    continue; // 未使用スロット
+                }
+                
+                const char* wwName = getWeatherSubCatName(ww);
+                if (!wwName) wwName = "気象特別警報";
+                const char* plName = getPrefecturalForecastName(pl);
+                if (!plName) plName = "一部地域";
+                
+                bool isOutOfRegionPair = false;
+                if (settings.myRegionCode != 0 && myPrefName) {
+                    if (!isPrefectureAffected(plName, myPrefName)) {
+                        isOutOfRegionPair = true;
+                    }
+                }
+
+                char localText[128];
+                snprintf(localText, sizeof(localText), "%s(%s)", wwName, plName);
+                
+                alertManager.addAlert(localText, 60000, false, latitude, longitude, disasterCat, pl, 0, isOutOfRegionPair);
+                
+                if (ww != 0) {
+                    if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+                        qzssState = 2;
+                        qzssTimeout = millis() + 60000;
+                        strncpy(alertText, localText, sizeof(alertText) - 1);
+                        alertText[sizeof(alertText) - 1] = '\0';
+                        xSemaphoreGive(qzssMutex);
+                    }
+                    hasAlertAdded = true;
+                }
+            }
+            if (hasAlertAdded) {
+                return;
+            }
             break;
         }
         case 11: { // 洪水
             uint32_t lv = getUbxBits(l1s_msg, 93, 4); // Lv_1
             uint64_t riverCode = getUbxBits64(l1s_msg, 53, 40); // Pl_1
             
-            // Serial.printf("[Debug MT43 Flood] lv:%d, riverCode:%llu (0x%llX)\n", lv, riverCode, riverCode);
-
-            const char* riverName = getQzssRiverName(riverCode, RIVER_CODE_TABLE, sizeof(RIVER_CODE_TABLE)/sizeof(QzssRiverCodeMap));
+            const char* riverName = getRiverName(riverCode);
             if (!riverName) riverName = "指定河川";
 
+            if (settings.myRegionCode != 0 && myPrefName) {
+                if (!isPrefectureAffected(riverName, myPrefName)) {
+                    isOutOfRegion = true;
+                }
+            }
+
+            if (lv == 1) {
+                if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+                    qzssTimeout = millis() + 60000;
+                    snprintf(alertText, sizeof(alertText), "洪水予報 解除:%s", riverName);
+                    xSemaphoreGive(qzssMutex);
+                }
+                alertManager.removeAlertsStartWith("洪水予報");
+                char cancelText[128];
+                snprintf(cancelText, sizeof(cancelText), "洪水予報 解除:%s", riverName);
+                alertManager.addAlert(cancelText, 60000, false, 0.0, 0.0, 0, 0, 0, isOutOfRegion);
+                return;
+            }
+
             const char* warnLevelStr = "警戒情報";
-            if (lv == 1) warnLevelStr = "解除";
-            else if (lv == 2) warnLevelStr = "氾濫警戒";
+            if (lv == 2) warnLevelStr = "氾濫警戒";
             else if (lv == 3) warnLevelStr = "氾濫危険";
             else if (lv == 4) warnLevelStr = "氾濫発生";
 
-            snprintf(alertText, sizeof(alertText), "洪水予報:%s(%s)", riverName, warnLevelStr);
+            snprintf(localText, sizeof(localText), "洪水予報:%s(%s)", riverName, warnLevelStr);
+            code = lv;
             break;
         }
         case 12: { // 台風
             uint32_t tn = getUbxBits(l1s_msg, 88, 7); // Tn (台風番号)
             uint32_t pr = getUbxBits(l1s_msg, 144, 11); // Pr (気圧)
-            snprintf(alertText, sizeof(alertText), "台風第%d号情報(中心気圧:%dhPa)", tn, pr);
+            snprintf(localText, sizeof(localText), "台風第%d号情報(中心気圧:%dhPa)", tn, pr);
+            code = tn;
             break;
         }
         case 14: { // 海上
-            uint32_t dw = getUbxBits(l1s_msg, 54, 5); // Dw_1
-            uint32_t pl = getUbxBits(l1s_msg, 59, 14); // Pl_1
-            const char* dwName = getQzssName(dw, MARINE_WARNING_TABLE, sizeof(MARINE_WARNING_TABLE)/sizeof(QzssCodeMap));
-            if (!dwName) dwName = "警報";
-            const char* plName = getQzssName(pl, MARINE_FORECAST_TABLE, sizeof(MARINE_FORECAST_TABLE)/sizeof(QzssCodeMap));
-            if (!plName) plName = "海域";
-            snprintf(alertText, sizeof(alertText), "海上%s(%s)", dwName, plName);
+            bool hasAlertAdded = false;
+            for (int pairIdx = 0; pairIdx < 8; pairIdx++) {
+                int dwOffset = 54 + pairIdx * 19;
+                int plOffset = 59 + pairIdx * 19;
+                
+                uint32_t dw = getUbxBits(l1s_msg, dwOffset, 5); // Dw_x
+                uint32_t pl = getUbxBits(l1s_msg, plOffset, 14); // Pl_x
+                
+                if (dw == 0 && pl == 0) {
+                    continue; // 未使用スロット
+                }
+                
+                const char* dwName = getMarineWarningName(dw);
+                char dwNameBuf[32];
+                if (!dwName) {
+                    snprintf(dwNameBuf, sizeof(dwNameBuf), "海上警報(コード:%d)", dw);
+                    dwName = dwNameBuf;
+                }
+                const char* plName = getMarineForecastName(pl);
+                char plNameBuf[64];
+                if (!plName) {
+                    snprintf(plNameBuf, sizeof(plNameBuf), "海域(コード:%d)", pl);
+                    plName = plNameBuf;
+                }
+
+                bool isOutOfRegionPair = false;
+                if (settings.myRegionCode != 0 && myPrefName) {
+                    if (!isPrefectureAffected(plName, myPrefName)) {
+                        isOutOfRegionPair = true;
+                    }
+                }
+
+                char localText[128];
+                if (dw == 0) {
+                    snprintf(localText, sizeof(localText), "海上警報解除(%s等)", plName);
+                    alertManager.removeAlertsStartWith("海上");
+                } else {
+                    snprintf(localText, sizeof(localText), "%s(%s)", dwName, plName);
+                }
+
+                alertManager.addAlert(localText, 60000, false, latitude, longitude, disasterCat, pl, 0, isOutOfRegionPair);
+                
+                if (dw != 0) {
+                    if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+                        qzssState = 2;
+                        qzssTimeout = millis() + 60000;
+                        strncpy(alertText, localText, sizeof(alertText) - 1);
+                        alertText[sizeof(alertText) - 1] = '\0';
+                        xSemaphoreGive(qzssMutex);
+                    }
+                    hasAlertAdded = true;
+                }
+            }
+            if (hasAlertAdded) {
+                return;
+            }
             break;
         }
         default:
-            snprintf(alertText, sizeof(alertText), "QZSS 災害情報 (種別:%d)", disasterCat);
+            snprintf(localText, sizeof(localText), "QZSS 災害情報 (種別:%d)", disasterCat);
             break;
         }
-        alertManager.addAlert(alertText, 30000, false);
+
+        if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+            qzssState = 2;
+            qzssTimeout = millis() + 60000;
+            strncpy(alertText, localText, sizeof(alertText) - 1);
+            alertText[sizeof(alertText) - 1] = '\0';
+            xSemaphoreGive(qzssMutex);
+        }
+        alertManager.addAlert(localText, 60000, false, latitude, longitude, disasterCat, code, 0, isOutOfRegion);
     }
 }
 
@@ -325,52 +621,57 @@ void QzssParser::decodeMT44(const uint8_t* l1s_msg) {
     uint32_t provider = getUbxBits(l1s_msg, 35, 5); // プロバイダ(A3)
     uint32_t hazardCat = getUbxBits(l1s_msg, 40, 7); // 災害カテゴリ(A4)
     uint32_t guidance = getUbxBits(l1s_msg, 70, 10); // 避難勧告(A11)
+    uint32_t a12 = getUbxBits(l1s_msg, 80, 16); // 楕円中心緯度(A12)
+    uint32_t a13 = getUbxBits(l1s_msg, 96, 17); // 楕円中心経度(A13)
+    uint32_t a14 = getUbxBits(l1s_msg, 113, 5); // 長軸半径(A14)
+    uint32_t a15 = getUbxBits(l1s_msg, 118, 5); // 短軸半径(A15)
+    uint32_t a16 = getUbxBits(l1s_msg, 123, 6); // 方位角(A16)
 
-    // Serial.printf("[Debug decodeMT44] msgType:%d, country:%d, provider:%d, hazard:%d\n", msgType, country, provider, hazardCat);
-
-    if (country == 111) { // 日本国コード (2進数001101111 = 10進数111)
+    bool isOutOfRegion = false;
+    if (country == 111) { // 日本国コード
         if (msgType == 0) {
             if (alertManager.hasRealAlert()) {
                 return;
             }
-            qzssState = 1;
-            qzssTimeout = millis() + 15000;
-            snprintf(alertText, sizeof(alertText), "DCX 訓練/試験メッセージ");
-            alertManager.addAlert(alertText, 15000, true);
+            char localText[256] = "DCX 訓練/試験メッセージ";
+            if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+                qzssState = 1;
+                qzssTimeout = millis() + 15000;
+                strncpy(alertText, localText, sizeof(alertText) - 1);
+                alertText[sizeof(alertText) - 1] = '\0';
+                xSemaphoreGive(qzssMutex);
+            }
+            alertManager.addAlert(localText, 15000, true, 0.0, 0.0, 0, 0, 0, isOutOfRegion);
         } else if (msgType == 1 || msgType == 2) {
-            qzssState = 3; 
-            qzssTimeout = millis() + 30000;
-            
+            uint64_t prefMask = 0;
+
             // 1. 災害種別の日本語化
-            const char* hazardName = getQzssName(hazardCat, DCX_HAZARD_TABLE, sizeof(DCX_HAZARD_TABLE)/sizeof(QzssCodeMap));
+            const char* hazardName = getDcxHazardName(hazardCat);
             if (!hazardName) hazardName = "災害情報";
 
-            // 2. 避難ガイダンステキストの構築
-            char guidanceStr[64] = "指示なし";
-            if (guidance > 0) {
-                const char* directText = getQzssName(guidance, DCX_GUIDANCE_TEXT_TABLE, sizeof(DCX_GUIDANCE_TEXT_TABLE)/sizeof(QzssCodeMap));
-                if (directText) {
-                    strncpy(guidanceStr, directText, sizeof(guidanceStr));
-                } else {
-                    // 合成ルール
-                    uint32_t basic = (guidance >> 8) & 0x03;
-                    uint32_t info = guidance & 0xFF;
-                    const char* basicStr = "";
-                    if (basic == 1) basicStr = "留まれ:";
-                    else if (basic == 2) basicStr = "向かえ:";
-                    else if (basic == 3) basicStr = "離れろ:";
-                    
-                    const char* infoStr = "";
-                    if (info == 1) infoStr = "頑丈な建物";
-                    else if (info == 2) infoStr = "3階以上";
-                    else if (info == 3) infoStr = "地下";
-                    else if (info == 4) infoStr = "山";
-                    else if (info == 5) infoStr = "水場";
-                    else if (info == 6) infoStr = "化学工場";
-                    else if (info == 7) infoStr = "崖";
-                    
-                    snprintf(guidanceStr, sizeof(guidanceStr), "%s%s", basicStr, infoStr);
-                }
+            // 2. 避難ガイダンステキストの構築 (QZSS_Tables.h の高精度定義を使用)
+            String guidanceText = getDcxGuidanceText(guidance);
+            char guidanceStr[128];
+            if (guidanceText.length() > 0) {
+                strncpy(guidanceStr, guidanceText.c_str(), sizeof(guidanceStr) - 1);
+                guidanceStr[sizeof(guidanceStr) - 1] = '\0';
+            } else {
+                strcpy(guidanceStr, "指示なし");
+            }
+
+            // 楕円パラメータの変換 (A12-A16 が 0 でない場合)
+            double latitude = 0.0;
+            double longitude = 0.0;
+            double ellipseMajor = 0.0;
+            double ellipseMinor = 0.0;
+            double ellipseAzimuth = 0.0;
+
+            if (a12 != 0 || a13 != 0 || a14 != 0) {
+                latitude = -90.0 + (180.0 / 65535.0) * a12;
+                longitude = -180.0 + (360.0 / 131071.0) * a13;
+                ellipseMajor = getDcxEllipseRadius(a14);
+                ellipseMinor = getDcxEllipseRadius(a15);
+                ellipseAzimuth = -90.0 + (180.0 / 64.0) * a16;
             }
 
             // 3. 対象地域の構築
@@ -379,12 +680,13 @@ void QzssParser::decodeMT44(const uint8_t* l1s_msg) {
                 uint32_t ex8 = getUbxBits(l1s_msg, 147, 1);
                 uint64_t ex9 = getUbxBits64(l1s_msg, 148, 64);
                 if (ex8 == 0) { // 都道府県コード
+                    prefMask = ex9;
                     int count = 0;
                     areaStr[0] = '\0';
                     for (int i = 1; i <= 47; i++) {
-                        uint64_t bitMask = (uint64_t)1 << (64 - i);
+                        uint64_t bitMask = 1ULL << (64 - i);
                         if (ex9 & bitMask) {
-                            const char* prefName = getQzssName(i, PREFECTURE_JIS_TABLE, sizeof(PREFECTURE_JIS_TABLE)/sizeof(QzssCodeMap));
+                            const char* prefName = getPrefectureJisName(i);
                             if (prefName) {
                                 if (count > 0) strncat(areaStr, ",", sizeof(areaStr) - strlen(areaStr) - 1);
                                 strncat(areaStr, prefName, sizeof(areaStr) - strlen(areaStr) - 1);
@@ -404,7 +706,10 @@ void QzssParser::decodeMT44(const uint8_t* l1s_msg) {
                         uint32_t cityCode = getUbxBits(l1s_msg, 148 + i*16, 16);
                         if (cityCode > 0) {
                             uint32_t prefId = cityCode / 1000;
-                            const char* prefName = getQzssName(prefId, PREFECTURE_JIS_TABLE, sizeof(PREFECTURE_JIS_TABLE)/sizeof(QzssCodeMap));
+                            if (prefId >= 1 && prefId <= 47) {
+                                prefMask |= (1ULL << (64 - prefId));
+                            }
+                            const char* prefName = getPrefectureJisName(prefId);
                             if (prefName) {
                                 if (count > 0) strncat(areaStr, ",", sizeof(areaStr) - strlen(areaStr) - 1);
                                 strncat(areaStr, prefName, sizeof(areaStr) - strlen(areaStr) - 1);
@@ -422,7 +727,10 @@ void QzssParser::decodeMT44(const uint8_t* l1s_msg) {
                 uint32_t ex1 = getUbxBits(l1s_msg, 147, 16);
                 if (ex1 > 0) {
                     uint32_t prefId = ex1 / 1000;
-                    const char* prefName = getQzssName(prefId, PREFECTURE_JIS_TABLE, sizeof(PREFECTURE_JIS_TABLE)/sizeof(QzssCodeMap));
+                    if (prefId >= 1 && prefId <= 47) {
+                        prefMask |= (1ULL << (64 - prefId));
+                    }
+                    const char* prefName = getPrefectureJisName(prefId);
                     if (prefName) {
                         snprintf(areaStr, sizeof(areaStr), "%s内", prefName);
                     } else {
@@ -431,15 +739,41 @@ void QzssParser::decodeMT44(const uint8_t* l1s_msg) {
                 }
             }
 
+            // Region filtering for J-Alert/L-Alert based on prefMask
+            if (settings.myRegionCode >= 1 && settings.myRegionCode <= 47 && prefMask != 0) {
+                uint64_t bitMask = 1ULL << (64 - settings.myRegionCode);
+                if ((prefMask & bitMask) == 0) {
+                    isOutOfRegion = true;
+                    Serial.printf("[QZSS] 地域フィルタ: 自地域コード %d が prefMask %08x%08x に含まれないため、警告LEDを無効にします\n",
+                                  settings.myRegionCode, (uint32_t)(prefMask >> 32), (uint32_t)(prefMask & 0xFFFFFFFF));
+                }
+            }
+
             const char* typeStr = (provider == 2 || provider == 3) ? "Jアラート" : "Lアラート";
-            snprintf(alertText, sizeof(alertText), "%s:%s(%s) %s", typeStr, hazardName, areaStr, guidanceStr);
+            char localText[256];
+            snprintf(localText, sizeof(localText), "%s:%s(%s) %s", typeStr, hazardName, areaStr, guidanceStr);
             Serial.printf("\n[MT44] %s: %s, 対象:%s, 指示:%s\n", typeStr, hazardName, areaStr, guidanceStr);
-            alertManager.addAlert(alertText, 30000, false);
+            
+            if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+                qzssState = 3;
+                qzssTimeout = millis() + 60000;
+                strncpy(alertText, localText, sizeof(alertText) - 1);
+                alertText[sizeof(alertText) - 1] = '\0';
+                xSemaphoreGive(qzssMutex);
+            }
+            alertManager.addAlert(localText, 60000, false, latitude, longitude, 44, hazardCat, prefMask, isOutOfRegion, ellipseMajor, ellipseMinor, ellipseAzimuth);
         } else if (msgType == 3) {
-            qzssState = 1;
-            qzssTimeout = millis() + 15000;
-            snprintf(alertText, sizeof(alertText), "DCX 警報解除");
-            alertManager.addAlert(alertText, 15000, false);
+            char localText[256] = "Jアラート/Lアラート 警報解除";
+            if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
+                qzssState = 1;
+                qzssTimeout = millis() + 60000;
+                strncpy(alertText, localText, sizeof(alertText) - 1);
+                alertText[sizeof(alertText) - 1] = '\0';
+                xSemaphoreGive(qzssMutex);
+            }
+            alertManager.removeAlertsStartWith("Jアラート");
+            alertManager.removeAlertsStartWith("Lアラート");
+            alertManager.addAlert(localText, 60000, false, 0.0, 0.0, 0, 0, 0, isOutOfRegion);
         }
     }
 }

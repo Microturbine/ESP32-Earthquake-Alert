@@ -20,14 +20,17 @@ public:
     
     // アラート保持・表示用
     int getEwsAlertState(); // 0:なし, 1:警報
-    const char* getEwsAlertText();
+    String getEwsAlertText();
     void resetAlert();
     void updateTimeouts(uint32_t now);
     
-    // メインタスク共用/カプセル化用
-    SemaphoreHandle_t i2cMutex;
-
+    // 消音制御
+    void setMute(bool mute);
+    bool getMute();
+    
 private:
+    SemaphoreHandle_t i2cMutex;
+    SemaphoreHandle_t stateMutex;
     RDA5807 rx;
     int audioInPin;
     EwsState currentState;
@@ -44,10 +47,17 @@ private:
     char ewsAlertText[64];
     unsigned long ewsAlertTimeout;
     
+    int cachedFreq;
+    int cachedRssi;
+    bool manualUnmute;
+    bool isMuted;
+    
     float goertzel(int *samples, float targetFreq, int numSamples);
     uint32_t reverseBits(uint32_t val, int width);
     const char* getRegionName(uint16_t code);
     int lookup(uint8_t val, const uint8_t *table, int size, int offset);
+    bool decodeBCH3216(uint32_t &codeword);
+    uint16_t getPrefectureCodeFromEwsArea(uint16_t areaData);
 };
 
 extern EwsDecoder ewsDecoder;

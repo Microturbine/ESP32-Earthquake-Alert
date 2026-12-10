@@ -2,15 +2,19 @@
 #include <string.h>
 
 AlertManager alertManager;
+extern char timeStr[10];
 
 AlertManager::AlertManager() {
     alertCount = 0;
+    historyCount = 0;
     newAlertFlag = false;
     changedFlag = false;
     mutex = xSemaphoreCreateMutex();
 }
 
-bool AlertManager::addAlert(const char* text, uint32_t timeoutMs, bool isTest) {
+bool AlertManager::addAlert(const char* text, uint32_t timeoutMs, bool isTest,
+                            double latitude, double longitude, int disasterCat, int code, uint64_t prefMask, bool isOutOfRegion,
+                            double ellipseMajor, double ellipseMinor, double ellipseAzimuth) {
     bool added = false;
     if (xSemaphoreTake(mutex, portMAX_DELAY)) {
         uint32_t now = millis();
@@ -39,11 +43,20 @@ bool AlertManager::addAlert(const char* text, uint32_t timeoutMs, bool isTest) {
         bool found = false;
         for (int i = 0; i < alertCount; i++) {
             if (strcmp(alerts[i].text, text) == 0) {
-                if (expiry > alerts[i].expiry) {
+                if ((int32_t)(expiry - alerts[i].expiry) > 0) {
                     alerts[i].expiry = expiry;
                     changedFlag = true;
                 }
                 alerts[i].isTest = isTest;
+                alerts[i].latitude = latitude;
+                alerts[i].longitude = longitude;
+                alerts[i].disasterCat = disasterCat;
+                alerts[i].code = code;
+                alerts[i].prefMask = prefMask;
+                alerts[i].isOutOfRegion = isOutOfRegion;
+                alerts[i].ellipseMajor = ellipseMajor;
+                alerts[i].ellipseMinor = ellipseMinor;
+                alerts[i].ellipseAzimuth = ellipseAzimuth;
                 found = true;
                 break;
             }
@@ -55,7 +68,7 @@ bool AlertManager::addAlert(const char* text, uint32_t timeoutMs, bool isTest) {
                 int earliestIdx = 0;
                 uint32_t earliestExpiry = alerts[0].expiry;
                 for (int i = 1; i < alertCount; i++) {
-                    if (alerts[i].expiry < earliestExpiry) {
+                    if ((int32_t)(alerts[i].expiry - earliestExpiry) < 0) {
                         earliestExpiry = alerts[i].expiry;
                         earliestIdx = i;
                     }
@@ -71,10 +84,36 @@ bool AlertManager::addAlert(const char* text, uint32_t timeoutMs, bool isTest) {
             alerts[alertCount].text[sizeof(alerts[alertCount].text) - 1] = '\0';
             alerts[alertCount].expiry = expiry;
             alerts[alertCount].isTest = isTest;
+            alerts[alertCount].latitude = latitude;
+            alerts[alertCount].longitude = longitude;
+            alerts[alertCount].disasterCat = disasterCat;
+            alerts[alertCount].code = code;
+            alerts[alertCount].prefMask = prefMask;
+            alerts[alertCount].isOutOfRegion = isOutOfRegion;
+            alerts[alertCount].ellipseMajor = ellipseMajor;
+            alerts[alertCount].ellipseMinor = ellipseMinor;
+            alerts[alertCount].ellipseAzimuth = ellipseAzimuth;
             alertCount++;
             added = true;
             newAlertFlag = true;
             changedFlag = true;
+
+            // 履歴ログへの追加
+            int startIdx = (historyCount < MAX_HISTORY - 1) ? historyCount : (MAX_HISTORY - 1);
+            for (int j = startIdx; j > 0; j--) {
+                history[j] = history[j - 1];
+            }
+            strncpy(history[0].text, text, sizeof(history[0].text) - 1);
+            history[0].text[sizeof(history[0].text) - 1] = '\0';
+            history[0].isTest = isTest;
+            history[0].isOutOfRegion = isOutOfRegion;
+            history[0].receivedMillis = now;
+            strncpy(history[0].receivedTimeStr, timeStr, sizeof(history[0].receivedTimeStr) - 1);
+            history[0].receivedTimeStr[sizeof(history[0].receivedTimeStr) - 1] = '\0';
+
+            if (historyCount < MAX_HISTORY) {
+                historyCount++;
+            }
         }
         
         xSemaphoreGive(mutex);
@@ -102,7 +141,7 @@ void AlertManager::update(uint32_t now) {
     if (xSemaphoreTake(mutex, portMAX_DELAY)) {
         int writeIdx = 0;
         for (int i = 0; i < alertCount; i++) {
-            if (now < alerts[i].expiry) {
+            if (alerts[i].expiry == 0 || (int32_t)(alerts[i].expiry - now) > 0) {
                 alerts[writeIdx++] = alerts[i];
             } else {
                 changedFlag = true;
@@ -143,7 +182,7 @@ bool AlertManager::hasRealAlert() {
 
 bool AlertManager::hasRealAlertInternal() const {
     for (int i = 0; i < alertCount; i++) {
-        if (!alerts[i].isTest) {
+        if (!alerts[i].isTest && !alerts[i].isOutOfRegion) {
             return true;
         }
     }
@@ -190,6 +229,18 @@ int AlertManager::copyAlerts(Alert* dest, int maxCount) {
         count = (alertCount < maxCount) ? alertCount : maxCount;
         for (int i = 0; i < count; i++) {
             dest[i] = alerts[i];
+        }
+        xSemaphoreGive(mutex);
+    }
+    return count;
+}
+
+int AlertManager::copyHistory(HistoryAlert* dest, int maxCount) {
+    int count = 0;
+    if (xSemaphoreTake(mutex, portMAX_DELAY)) {
+        count = (historyCount < maxCount) ? historyCount : maxCount;
+        for (int i = 0; i < count; i++) {
+            dest[i] = history[i];
         }
         xSemaphoreGive(mutex);
     }

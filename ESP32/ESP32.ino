@@ -9,6 +9,9 @@
 #include "EWS_Decoder.h"
 #include "QZSS_Parser.h"
 #include "AlertManager.h"
+#include "WebUIManager.h"
+#include <WiFi.h>
+#include <ArduinoOTA.h>
 
 // ハードウェアピン
 #define AUDIO_IN_PIN 4
@@ -24,8 +27,10 @@ TaskHandle_t taskCore0Handle;
 
 int svCount = 0;
 char timeStr[10] = "--:--:--";
-char nmeaBuffer[82];
-int nmeaIndex = 80;
+char nmeaBuffer[90];
+int nmeaIndex = sizeof(nmeaBuffer);
+char lastGga[120] = "No Data";
+uint32_t lastGgaTime = 0;
 
 // 差分描画用変数
 int lastFreq = -1, lastRssi = -1, lastSvCount = -1, lastVol = -1;
@@ -48,10 +53,23 @@ void processCommand(char* cmd) {
         Serial.println("v[数字]           : 音量を設定します (例: v5 で音量5に設定 [0-15])");
         Serial.println("area [コード]     : アラート対象とする地域コードを設定します (例: area 13)");
         Serial.println("                    ※都道府県コード等 (例: 13=東京, 27=大阪, 0=全域受信)");
+        Serial.println("wifi [SSID] [PASS]: WiFi SSIDとパスワードを設定します (例: wifi MySSID MyPass)");
         Serial.println("[数字]            : FMラジオの周波数を設定します (例: 85.2 で 85.2MHz)");
         Serial.println("test [43/44] [16進] : 指定した16進データでみちびきデコードをテストします");
         Serial.println("                    (例: test 44 533B0604DE195524CDA30305...)");
         Serial.println("--------------------\n");
+    } else if (strncmp(cmd, "wifi ", 5) == 0) {
+        char* ssid = &cmd[5];
+        char* space = strchr(ssid, ' ');
+        String pass = "";
+        if (space != NULL) {
+            *space = '\0';
+            pass = String(space + 1);
+        }
+        settings.setWiFi(String(ssid), pass);
+        Serial.printf("WiFi設定保存: SSID: %s, Pass: %s (再起動します...)\n", ssid, pass.c_str());
+        delay(500);
+        ESP.restart();
     } else if (strncmp(cmd, "area ", 5) == 0) {
         uint32_t code = strtoul(&cmd[5], NULL, 10);
         settings.setRegion(code);
@@ -79,7 +97,7 @@ void processCommand(char* cmd) {
         } else if (mt == 44) {
             qzssParser.decodeMT44(l1s_msg);
         }
-        Serial.printf("結果: %s\n", qzssParser.getAlertText());
+        Serial.printf("結果: %s\n", qzssParser.getAlertText().c_str());
     } else if (cmd[0] == 'v' || cmd[0] == 'V') {
         int vol = atoi(&cmd[1]);
         if (vol >= 0 && vol <= 15) {
@@ -107,22 +125,34 @@ void taskCore0(void *pvParameters) {
     char cmdBuffer[128];
     int cmdIndex = 0;
     uint32_t lastUpdate = 0;
+    uint32_t lastWiFiCheck = 0;
 
     for (;;) {
         uint32_t now = millis();
 
-        // Bootボタン監視（押下でLOW）
-        if (digitalRead(BOOT_BUTTON_PIN) == LOW) {
+        // Bootボタン監視（押下でLOW）と簡易デバウンス (500ms)
+        static uint32_t lastButtonPressTime = 0;
+        if (digitalRead(BOOT_BUTTON_PIN) == LOW && (now - lastButtonPressTime > 500)) {
+            lastButtonPressTime = now;
             qzssParser.resetAlert();
             ewsDecoder.resetState();
             alertManager.clear();
             ledBlinkCount = 0;
             digitalWrite(ALERT_LED, LOW);
+            Serial.println("実機BOOTボタン押下によりアラートをクリアしました。");
         }
 
         // 1. LCD更新
         if (now - lastUpdate > 1000) {
             lastUpdate = now;
+            
+            // GPS Timeout check
+            if (lastGgaTime > 0 && now - lastGgaTime > 15000) {
+                svCount = 0;
+                strcpy(timeStr, "--:--:--");
+                strcpy(lastGga, "GPS Signal Lost");
+            }
+
             int freq = ewsDecoder.getFrequency();
             int rssi = ewsDecoder.getRssi();
             int vol = settings.volume;
@@ -138,7 +168,19 @@ void taskCore0(void *pvParameters) {
             // 新しいアラートの検知
             bool newAlert = alertManager.checkAndClearNewAlert() || 
                             (eState == DECODE_FRAME && lastEwsState == SEARCH_SYNC);
-            if (newAlert) {
+            
+            // Only blink LED if there is an active alert that affects our region
+            bool hasInRegionAlert = false;
+            Alert activeAlerts[AlertManager::MAX_ALERTS];
+            int count = alertManager.copyAlerts(activeAlerts, AlertManager::MAX_ALERTS);
+            for (int i = 0; i < count; i++) {
+                if (!activeAlerts[i].isOutOfRegion) {
+                    hasInRegionAlert = true;
+                    break;
+                }
+            }
+
+            if (newAlert && hasInRegionAlert) {
                 ledBlinkCount = 10; // 5回点滅
                 nextLedToggleTime = millis();
             }
@@ -159,7 +201,7 @@ void taskCore0(void *pvParameters) {
         }
 
         // LED点滅の非同期処理
-        if (ledBlinkCount > 0 && now >= nextLedToggleTime) {
+        if (ledBlinkCount > 0 && (int32_t)(now - nextLedToggleTime) >= 0) {
             nextLedToggleTime = now + 250; // 250msおきに反転
             ledState = !ledState;
             digitalWrite(ALERT_LED, ledState ? HIGH : LOW);
@@ -188,10 +230,21 @@ void taskCore0(void *pvParameters) {
             uint8_t c = gpsSerial.read();
 
             if (c == '$') nmeaIndex = 0;
-            if (nmeaIndex < 80) nmeaBuffer[nmeaIndex++] = c;
+            if (nmeaIndex < 88) nmeaBuffer[nmeaIndex++] = c;
             if (c == '\n' && nmeaIndex > 6) {
                 nmeaBuffer[nmeaIndex] = '\0';
-                if (nmeaBuffer[0] == '$' && nmeaBuffer[3] == 'G' && nmeaBuffer[4] == 'G' && nmeaBuffer[5] == 'A') {
+                char* ggaPos = strstr(nmeaBuffer, "GGA");
+                if (nmeaBuffer[0] == '$' && ggaPos != nullptr && (ggaPos - nmeaBuffer) < 6) {
+                    lastGgaTime = millis();
+                    // Copy raw NMEA sentence, strip trailing newlines
+                    strncpy(lastGga, nmeaBuffer, sizeof(lastGga) - 1);
+                    lastGga[sizeof(lastGga) - 1] = '\0';
+                    int ggaLen = strlen(lastGga);
+                    while (ggaLen > 0 && (lastGga[ggaLen - 1] == '\r' || lastGga[ggaLen - 1] == '\n')) {
+                        lastGga[ggaLen - 1] = '\0';
+                        ggaLen--;
+                    }
+
                     int commaCount = 0;
                     char* timeStart = NULL;
                     char* satStart = NULL;
@@ -204,7 +257,7 @@ void taskCore0(void *pvParameters) {
                     }
                     if (timeStart && satStart) {
                         svCount = atoi(satStart);
-                        if (timeStart[0] >= '0' && timeStart[0] <= '9' && timeStart[1] >= '0') {
+                        if (timeStart[0] >= '0' && timeStart[0] <= '9' && timeStart[1] >= '0' && timeStart[1] <= '9') {
                             int h = (timeStart[0]-'0')*10 + (timeStart[1]-'0');
                             int m = (timeStart[2]-'0')*10 + (timeStart[3]-'0');
                             int s = (timeStart[4]-'0')*10 + (timeStart[5]-'0');
@@ -213,12 +266,36 @@ void taskCore0(void *pvParameters) {
                         }
                     }
                 }
-                nmeaIndex = 80;
+                nmeaIndex = 88;
             }
 
             qzssParser.parseUbx(c);
         }
 
+        // WiFi 自動再接続チェック (30秒おき)
+        if (!webUIManager.isAPMode() && settings.wifiSSID.length() > 0) {
+            // 初回ループ時に lastWiFiCheck を現在の時刻で初期化
+            static bool wifiCheckInitialized = false;
+            if (!wifiCheckInitialized) {
+                lastWiFiCheck = now;
+                wifiCheckInitialized = true;
+            }
+
+            if (now - lastWiFiCheck > 30000) {
+                lastWiFiCheck = now;
+                wl_status_t status = WiFi.status();
+                // 完全に切断されている場合のみ再接続を試みる（接続中の状態遷移時などの競合を防ぐ）
+                if (status == WL_CONNECTION_LOST || status == WL_DISCONNECTED) {
+                    Serial.println("[WiFi] 接続が完全に切断されています。再接続を試みます...");
+                    WiFi.disconnect();
+                    vTaskDelay(100 / portTICK_PERIOD_MS);
+                    WiFi.begin(settings.wifiSSID.c_str(), settings.wifiPassword.c_str());
+                }
+            }
+        }
+
+        webUIManager.handleClient();
+        ArduinoOTA.handle();
         vTaskDelay(10 / portTICK_PERIOD_MS);
     }
 }
@@ -238,12 +315,13 @@ void setup() {
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     
     displayManager.init();
+    webUIManager.init();
     ewsDecoder.init(I2C_SDA, I2C_SCL, AUDIO_IN_PIN);
     ewsDecoder.setFrequency(settings.defaultFreq);
     ewsDecoder.setVolume(settings.volume);
     
     xTaskCreatePinnedToCore(
-      taskCore0, "TaskCore0", 8192, NULL, 1, &taskCore0Handle, 0
+      taskCore0, "TaskCore0", 16384, NULL, 1, &taskCore0Handle, 0
     );
 }
 
