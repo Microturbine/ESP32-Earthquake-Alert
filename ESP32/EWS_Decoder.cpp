@@ -113,8 +113,8 @@ void EwsDecoder::init(int i2c_sda, int i2c_scl, int audio_pin) {
     ewsAlertTimeout = 0;
     cachedFreq = 8520;
     cachedRssi = 0;
-    manualUnmute = false;
-    isMuted = true;
+    manualUnmute = true;
+    isMuted = false;
 
     i2cMutex = xSemaphoreCreateMutex();
     stateMutex = xSemaphoreCreateMutex();
@@ -123,7 +123,7 @@ void EwsDecoder::init(int i2c_sda, int i2c_scl, int audio_pin) {
     if (xSemaphoreTake(i2cMutex, portMAX_DELAY)) {
         rx.setup();
         rx.setBand(1);
-        rx.setMute(true); // ミュートで起動
+        rx.setMute(false); // 起動時から音声出力ON（アンプ側のスイッチで調整）
         rx.setMono(true);
         xSemaphoreGive(i2cMutex);
     }

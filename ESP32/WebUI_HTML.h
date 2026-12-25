@@ -649,6 +649,20 @@ const char WEBUI_HTML[] PROGMEM = R"rawhtml(
             font-family: inherit;
         }
 
+        .leaflet-tile-pane {
+            filter: invert(92%) hue-rotate(180deg) brightness(95%) contrast(95%);
+        }
+
+        .leaflet-control-attribution {
+            background: rgba(19, 15, 34, 0.7) !important;
+            color: var(--text-secondary) !important;
+            font-size: 10px !important;
+        }
+
+        .leaflet-control-attribution a {
+            color: var(--text-secondary) !important;
+        }
+
         .leaflet-popup-content-wrapper {
             background: var(--bg-secondary) !important;
             color: var(--text-primary) !important;
@@ -1365,11 +1379,13 @@ const char WEBUI_HTML[] PROGMEM = R"rawhtml(
                     attributionControl: false
                 }).setView([36.2048, 138.2529], 5);
 
-                L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+                L.tileLayer('https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png', {
                     maxZoom: 10,
-                    minZoom: 3
+                    minZoom: 4,
+                    attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank" rel="noopener noreferrer">地理院タイル</a>'
                 }).addTo(map);
 
+                L.control.attribution({ position: 'bottomleft', prefix: false }).addTo(map);
                 L.control.zoom({ position: 'bottomright' }).addTo(map);
             } else {
                 initMapFallback();
