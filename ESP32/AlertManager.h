@@ -56,6 +56,9 @@ public:
     
     // テスト信号があるか
     bool hasTestAlert();
+
+    // 設定地域に該当する（地域外でない）警報があるか
+    bool hasInRegionAlert();
     
     // 新規警報フラグの取得とクリア
     bool checkAndClearNewAlert();
@@ -65,7 +68,7 @@ public:
     
     // 警報リストをスレッドセーフにコピーする
     int copyAlerts(Alert* dest, int maxCount);
-    static const int MAX_ALERTS = 48;
+    static const int MAX_ALERTS = 32;
     
     // 警報履歴リストをスレッドセーフにコピーする
     int copyHistory(HistoryAlert* dest, int maxCount);

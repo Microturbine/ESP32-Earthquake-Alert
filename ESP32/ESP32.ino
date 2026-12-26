@@ -170,15 +170,7 @@ void taskCore0(void *pvParameters) {
                             (eState == DECODE_FRAME && lastEwsState == SEARCH_SYNC);
             
             // Only blink LED if there is an active alert that affects our region
-            bool hasInRegionAlert = false;
-            Alert activeAlerts[AlertManager::MAX_ALERTS];
-            int count = alertManager.copyAlerts(activeAlerts, AlertManager::MAX_ALERTS);
-            for (int i = 0; i < count; i++) {
-                if (!activeAlerts[i].isOutOfRegion) {
-                    hasInRegionAlert = true;
-                    break;
-                }
-            }
+            bool hasInRegionAlert = alertManager.hasInRegionAlert();
 
             if (newAlert && hasInRegionAlert) {
                 ledBlinkCount = 10; // 5回点滅

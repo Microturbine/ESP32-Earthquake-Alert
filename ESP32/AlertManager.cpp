@@ -203,6 +203,20 @@ bool AlertManager::hasTestAlert() {
     return test;
 }
 
+bool AlertManager::hasInRegionAlert() {
+    bool inRegion = false;
+    if (xSemaphoreTake(mutex, portMAX_DELAY)) {
+        for (int i = 0; i < alertCount; i++) {
+            if (!alerts[i].isOutOfRegion) {
+                inRegion = true;
+                break;
+            }
+        }
+        xSemaphoreGive(mutex);
+    }
+    return inRegion;
+}
+
 bool AlertManager::checkAndClearNewAlert() {
     bool res = false;
     if (xSemaphoreTake(mutex, portMAX_DELAY)) {
