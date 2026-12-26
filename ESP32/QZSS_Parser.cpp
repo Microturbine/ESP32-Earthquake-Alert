@@ -480,12 +480,12 @@ void QzssParser::decodeMT43(const uint8_t* l1s_msg) {
                 char localText[128];
                 snprintf(localText, sizeof(localText), "%s(%s)", wwName, plName);
                 
-                alertManager.addAlert(localText, 60000, false, latitude, longitude, disasterCat, pl, 0, isOutOfRegionPair);
+                alertManager.addAlert(localText, 600000, false, latitude, longitude, disasterCat, pl, 0, isOutOfRegionPair);
                 
                 if (ww != 0) {
                     if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
                         qzssState = 2;
-                        qzssTimeout = millis() + 60000;
+                        qzssTimeout = millis() + 600000;
                         strncpy(alertText, localText, sizeof(alertText) - 1);
                         alertText[sizeof(alertText) - 1] = '\0';
                         xSemaphoreGive(qzssMutex);
@@ -574,19 +574,21 @@ void QzssParser::decodeMT43(const uint8_t* l1s_msg) {
                 }
 
                 char localText[128];
+                uint32_t marineTimeoutMs = 600000;
                 if (dw == 0) {
                     snprintf(localText, sizeof(localText), "海上警報解除(%s等)", plName);
                     alertManager.removeAlertsStartWith("海上");
+                    marineTimeoutMs = 60000;
                 } else {
                     snprintf(localText, sizeof(localText), "%s(%s)", dwName, plName);
                 }
 
-                alertManager.addAlert(localText, 60000, false, latitude, longitude, disasterCat, pl, 0, isOutOfRegionPair);
+                alertManager.addAlert(localText, marineTimeoutMs, false, latitude, longitude, disasterCat, pl, 0, isOutOfRegionPair);
                 
                 if (dw != 0) {
                     if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
                         qzssState = 2;
-                        qzssTimeout = millis() + 60000;
+                        qzssTimeout = millis() + 600000;
                         strncpy(alertText, localText, sizeof(alertText) - 1);
                         alertText[sizeof(alertText) - 1] = '\0';
                         xSemaphoreGive(qzssMutex);
@@ -606,12 +608,12 @@ void QzssParser::decodeMT43(const uint8_t* l1s_msg) {
 
         if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
             qzssState = 2;
-            qzssTimeout = millis() + 60000;
+            qzssTimeout = millis() + 600000;
             strncpy(alertText, localText, sizeof(alertText) - 1);
             alertText[sizeof(alertText) - 1] = '\0';
             xSemaphoreGive(qzssMutex);
         }
-        alertManager.addAlert(localText, 60000, false, latitude, longitude, disasterCat, code, 0, isOutOfRegion);
+        alertManager.addAlert(localText, 600000, false, latitude, longitude, disasterCat, code, 0, isOutOfRegion);
     }
 }
 
@@ -756,12 +758,12 @@ void QzssParser::decodeMT44(const uint8_t* l1s_msg) {
             
             if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {
                 qzssState = 3;
-                qzssTimeout = millis() + 60000;
+                qzssTimeout = millis() + 600000;
                 strncpy(alertText, localText, sizeof(alertText) - 1);
                 alertText[sizeof(alertText) - 1] = '\0';
                 xSemaphoreGive(qzssMutex);
             }
-            alertManager.addAlert(localText, 60000, false, latitude, longitude, 44, hazardCat, prefMask, isOutOfRegion, ellipseMajor, ellipseMinor, ellipseAzimuth);
+            alertManager.addAlert(localText, 600000, false, latitude, longitude, 44, hazardCat, prefMask, isOutOfRegion, ellipseMajor, ellipseMinor, ellipseAzimuth);
         } else if (msgType == 3) {
             char localText[256] = "Jアラート/Lアラート 警報解除";
             if (xSemaphoreTake(qzssMutex, portMAX_DELAY) == pdTRUE) {

@@ -1410,9 +1410,6 @@ const char WEBUI_HTML[] PROGMEM = R"rawhtml(
             }
 
             if (!alerts || alerts.length === 0) {
-                if (leafletLoaded && map) {
-                    map.setView([36.2048, 138.2529], 5);
-                }
                 return;
             }
 
@@ -1557,11 +1554,6 @@ const char WEBUI_HTML[] PROGMEM = R"rawhtml(
                     }
                 });
             });
-
-            if (leafletLoaded && map && mapMarkers.length > 0) {
-                const group = L.featureGroup(mapMarkers);
-                map.fitBounds(group.getBounds().pad(0.2));
-            }
         }
 
         function hexToRgba(hex, alpha) {

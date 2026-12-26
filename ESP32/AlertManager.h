@@ -65,7 +65,7 @@ public:
     
     // 警報リストをスレッドセーフにコピーする
     int copyAlerts(Alert* dest, int maxCount);
-    static const int MAX_ALERTS = 16;
+    static const int MAX_ALERTS = 48;
     
     // 警報履歴リストをスレッドセーフにコピーする
     int copyHistory(HistoryAlert* dest, int maxCount);
